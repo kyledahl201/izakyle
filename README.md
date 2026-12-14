@@ -68,7 +68,7 @@ You need [Omarchy](https://omarchy.org) with its Quickshell bar, Hyprland,
 
 ```bash
 # 1. The plugin
-git clone https://github.com/kyledahl201/izakyle \
+git clone --branch v1.0.1 https://github.com/kyledahl201/izakyle \
   ~/.config/omarchy/plugins/kyledahl201.izakyle
 omarchy bar put kyledahl201.izakyle --after omarchy.workspaces
 
@@ -85,6 +85,15 @@ omarchy restart shell
 ```
 
 Then start a Claude Code session and watch its lamp come on.
+
+To update to a newer release later:
+
+```bash
+git -C ~/.config/omarchy/plugins/kyledahl201.izakyle fetch --tags
+git -C ~/.config/omarchy/plugins/kyledahl201.izakyle checkout v1.0.1   # the new tag
+python3 ~/.config/omarchy/plugins/kyledahl201.izakyle/bin/install-hooks
+omarchy restart shell
+```
 
 > [!NOTE]
 > The hotkeys take over <kbd>Super</kbd> + <kbd>Alt</kbd> + <kbd>1</kbd>…<kbd>5</kbd>,
@@ -114,7 +123,9 @@ If you added the hotkeys, delete the Izakyle block from
 1. **Hooks.** Claude Code calls `bin/billboard hook` on `UserPromptSubmit`,
    `PreToolUse`, `PostToolUse`, `Notification`, `Stop` and `SessionEnd`. The
    helper walks up the process tree to the Claude process, claims a slot, and
-   records the status. A hook never blocks Claude: any error is swallowed.
+   records the status. Hooks are built to stay out of Claude's way: any
+   error is swallowed, a busy state file is skipped after a second rather
+   than waited on, and the window lookup runs at most every 30 seconds.
 2. **State.** One small JSON file, with a file lock around every change.
 3. **The sign.** `BarWidget.qml` draws the sign on its own surface on the
    desktop's bottom layer, under every window like the wallpaper. It's
@@ -155,7 +166,15 @@ QML edits show up after `omarchy restart shell`; reloading the plugin isn't enou
 Everything stays on your machine. The helper reads `/proc`, `hyprctl` and
 `tmux`, and writes one state file. It makes no network calls and sends no
 telemetry. The state file holds session ids, process ids, working
-directories and a short status line for each agent.
+directories and a short status line for each agent, never your prompts or
+tool inputs. It lives in a folder only you can read (`0700`, file `0600`),
+and tmux sockets are trusted only in your own private tmux folder.
+
+## Security
+
+Installing Izakyle means its hook runs on every Claude Code event, so pin a
+release (the install above clones the `v1.0.1` tag) and read changes before
+you pull. To report a problem, see [SECURITY.md](SECURITY.md).
 
 ## Credits
 

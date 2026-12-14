@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "kyledahl201.izakyle",
   "name": "Izakyle",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "kyledahl201",
   "description": "A neon rooftop sign with 一 to 十: one lamp per Claude Code session, green while it works, red at a gate. Click a lit number to jump to its window.",
   "kinds": ["bar-widget"],
