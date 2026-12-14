@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "kyledahl201.izakyle",
+  "name": "Izakyle",
+  "version": "1.0.0",
+  "author": "kyledahl201",
+  "description": "A neon rooftop sign with 一 to 十: one lamp per Claude Code session, green while it works, red at a gate. Click a lit number to jump to its window.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Izakyle",
+    "description": "Claude Code sessions as neon kanji 一 to 十",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "left"
+  }
+}

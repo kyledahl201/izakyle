@@ -1,0 +1,6 @@
+{
+  "slot.idle": "Free",
+  "slot.working": "%1 · working",
+  "slot.gate": "%1 · needs you",
+  "slot.done": "%1 · waiting for your reply"
+}

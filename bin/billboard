@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""Billboard state keeper for the kyledahl201.izakyle bar plugin.
+
+  billboard hook        Claude Code hook: reads the hook JSON on stdin and
+                        updates the slot (1-10) that session lights.
+  billboard focus N     Focus the window the agent in slot N runs in, on
+                        whatever workspace it is.
+  billboard arrange     Move each agent's window to the workspace with its number.
+  billboard sweep       Drop slots whose Claude process has exited.
+
+State lives in ~/.local/state/izakyle/state.json, which the bar widget
+watches. Each slot: {session, status: working|gate|done, pid, address, cwd}.
+"""
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+
+STATE_DIR = os.path.expanduser("~/.local/state/izakyle")
+STATE = os.path.join(STATE_DIR, "state.json")
+LOCK = os.path.join(STATE_DIR, "state.lock")
+SLOTS = 10
+GATE_TOOLS = {"AskUserQuestion", "ExitPlanMode"}
+
+
+def proc_ppid(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            data = f.read()
+        return int(data[data.rindex(")") + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def proc_start(pid):
+    """When the process started (clock ticks since boot): a pid alone can be
+    reused after a reboot, the pair can't."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            data = f.read()
+        return int(data[data.rindex(")") + 2:].split()[19])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def proc_comm(pid):
+    try:
+        with open(f"/proc/{pid}/comm") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def proc_is_claude(pid):
+    if proc_comm(pid) == "claude":
+        return True
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv = f.read().split(b"\0")
+    except OSError:
+        return False
+    return any(os.path.basename(a.decode(errors="ignore")) == "claude" for a in argv[:2])
+
+
+def proc_argv(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [a.decode(errors="ignore") for a in f.read().split(b"\0") if a]
+    except OSError:
+        return []
+
+
+def has_terminal(pid):
+    """A person can only ever see an agent that has a terminal. Headless
+    `claude -p` runs read from /dev/null and never get a window."""
+    try:
+        return os.readlink(f"/proc/{pid}/fd/0").startswith(("/dev/pts/", "/dev/tty"))
+    except OSError:
+        return False
+
+
+def background_id(pid):
+    """The id `claude attach` takes, when the agent is a background session
+    (hosted by `claude bg-pty-host ... /<id>.sock`); else ""."""
+    for anc in ancestors(proc_ppid(pid))[:4]:
+        argv = proc_argv(anc)
+        if "bg-pty-host" in argv or "--bg-pty-host" in argv:
+            for a in argv:
+                if a.endswith(".sock"):
+                    return os.path.basename(a)[:-5]
+    return ""
+
+
+def ancestors(pid):
+    seen = []
+    while pid > 1 and len(seen) < 64:
+        seen.append(pid)
+        pid = proc_ppid(pid)
+    return seen
+
+
+def find_claude_pid():
+    for pid in ancestors(os.getppid()):
+        if proc_is_claude(pid):
+            # The nearest Claude is the one this hook belongs to; if it is
+            # headless it gets no slot (never fall through to its parent).
+            return pid if has_terminal(pid) else 0
+    return 0
+
+
+def hypr_clients():
+    try:
+        out = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True,
+                             text=True, timeout=3).stdout
+        return json.loads(out or "[]")
+    except Exception:
+        return []
+
+
+def tmux_sockets():
+    base = os.environ.get("TMUX_TMPDIR") or "/tmp"
+    folder = os.path.join(base, f"tmux-{os.getuid()}")
+    try:
+        return [os.path.join(folder, n) for n in sorted(os.listdir(folder))]
+    except OSError:
+        return []
+
+
+def tmux(socket, *args):
+    try:
+        out = subprocess.run(["tmux", "-S", socket, *args], capture_output=True,
+                             text=True, timeout=3)
+        return out.stdout if out.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def locate(start_pid):
+    """Where an agent lives: {"address": window, "tmux": {...} or None}.
+
+    A terminal window owns the agent's process tree, unless the agent runs in
+    tmux: then the tree goes up to the tmux server, and the window is the one
+    holding a tmux client attached to the agent's session."""
+    by_pid = {}
+    for c in hypr_clients():
+        by_pid.setdefault(c.get("pid"), c.get("address", ""))
+    chain = ancestors(start_pid)
+    for pid in chain:
+        if pid in by_pid:
+            return {"address": by_pid[pid], "tmux": None}
+    chain_set = set(chain)
+    for socket in tmux_sockets():
+        panes = tmux(socket, "list-panes", "-a", "-F",
+                     "#{pane_pid} #{session_name} #{session_name}:#{window_index}.#{pane_index}")
+        for line in panes.splitlines():
+            parts = line.split(" ")
+            if len(parts) != 3 or not parts[0].isdigit() or int(parts[0]) not in chain_set:
+                continue
+            session, target = parts[1], parts[2]
+            clients = tmux(socket, "list-clients", "-F", "#{client_pid} #{client_session}")
+            for cline in clients.splitlines():
+                cpid, _, csession = cline.partition(" ")
+                if csession != session or not cpid.isdigit():
+                    continue
+                for pid in ancestors(int(cpid)):
+                    if pid in by_pid:
+                        return {"address": by_pid[pid],
+                                "tmux": {"socket": socket, "target": target}}
+            return {"address": "", "tmux": {"socket": socket, "target": target}}
+    return {"address": "", "tmux": None}
+
+
+def attach_window(bg_id, by_pid):
+    """The window already showing `claude attach <bg_id>`, if any."""
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        argv = proc_argv(int(name))
+        if len(argv) >= 3 and os.path.basename(argv[0]) == "claude" and argv[1] == "attach" \
+                and bg_id.startswith(argv[2]) and argv[2]:
+            for pid in ancestors(int(name)):
+                if pid in by_pid:
+                    return by_pid[pid]
+    return ""
+
+
+def place(entry):
+    """Fill in (or refresh) where the agent's window is."""
+    pid = int(entry.get("pid") or 0)
+    bg = background_id(pid)
+    entry["background"] = bg or None
+    if bg:
+        by_pid = {}
+        for c in hypr_clients():
+            by_pid.setdefault(c.get("pid"), c.get("address", ""))
+        entry["address"] = attach_window(bg, by_pid)
+        entry["tmux"] = None
+        return
+    where = locate(pid)
+    entry["address"] = where["address"]
+    entry["tmux"] = where["tmux"]
+
+
+def open_terminal(argv, cwd=None):
+    """Open a new terminal window running argv, on the current workspace."""
+    for launcher in (["xdg-terminal-exec"], ["foot"]):
+        try:
+            subprocess.Popen(launcher + argv, cwd=cwd if cwd and os.path.isdir(cwd) else None,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def alive(entry):
+    pid = int(entry.get("pid") or 0)
+    if pid <= 0 or not proc_is_claude(pid) or not has_terminal(pid):
+        return False
+    started = int(entry.get("started") or 0)
+    return started == 0 or started == proc_start(pid)
+
+
+class State:
+    def __enter__(self):
+        os.makedirs(STATE_DIR, exist_ok=True)
+        self.lock = open(LOCK, "a")
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
+        try:
+            with open(STATE) as f:
+                self.data = json.load(f)
+        except (OSError, ValueError):
+            self.data = {}
+        self.slots = self.data.get("slots") if isinstance(self.data.get("slots"), dict) else {}
+        self.before = json.dumps(self.slots, sort_keys=True)
+        return self
+
+    def sweep(self):
+        for key in list(self.slots):
+            if not alive(self.slots[key]):
+                del self.slots[key]
+
+    def slot_of(self, session):
+        for key, entry in self.slots.items():
+            if entry.get("session") == session:
+                return key
+        return None
+
+    def claim(self, session, cwd):
+        key = self.slot_of(session)
+        if key:
+            return key
+        pid = find_claude_pid()
+        if not pid:
+            return None
+        # One Claude process holds one slot, even across /clear.
+        for k, entry in list(self.slots.items()):
+            if int(entry.get("pid") or 0) == pid:
+                entry["session"] = session
+                entry["cwd"] = cwd
+                return k
+        for n in range(1, SLOTS + 1):
+            if str(n) not in self.slots:
+                self.slots[str(n)] = entry = {"session": session, "pid": pid,
+                                      "cwd": cwd, "started": proc_start(pid),
+                                      "status": "working"}
+                place(entry)
+                return str(n)
+        return None
+
+    def __exit__(self, *exc):
+        if json.dumps(self.slots, sort_keys=True) != self.before:
+            self.data = {"slots": self.slots, "updated": time.time()}
+            # Rewrite in place so the bar's file watch keeps following it.
+            with open(STATE, "w") as f:
+                json.dump(self.data, f)
+        fcntl.flock(self.lock, fcntl.LOCK_UN)
+        self.lock.close()
+
+
+def status_for(event):
+    name = event.get("hook_event_name", "")
+    if name in ("UserPromptSubmit", "PostToolUse"):
+        return "working"
+    if name == "PreToolUse":
+        return "gate" if event.get("tool_name") in GATE_TOOLS else "working"
+    if name == "Notification":
+        kind = event.get("notification_type") or ""
+        msg = str(event.get("message") or "").lower()
+        if kind in ("permission_prompt", "elicitation_dialog") or "permission" in msg:
+            return "gate"
+        return None
+    if name == "Stop":
+        return "done"
+    return None
+
+
+
+def detail_for(event, status):
+    """A short line for the hover card: what the agent is doing or wants."""
+    name = event.get("hook_event_name", "")
+    tool = str(event.get("tool_name") or "")[:40]
+    if status == "done":
+        return "turn complete"
+    if status == "gate":
+        if tool == "AskUserQuestion":
+            return "asked you a question"
+        if tool == "ExitPlanMode":
+            return "plan ready for review"
+        msg = str(event.get("message") or "")
+        prefix = "Claude needs your permission to use "
+        if msg.startswith(prefix):
+            return "permission: " + msg[len(prefix):][:40]
+        return (msg or "needs your input")[:60]
+    if name == "PreToolUse" and tool:
+        return "running " + tool
+    return "thinking"
+
+
+def cmd_hook():
+    try:
+        event = json.load(sys.stdin)
+    except ValueError:
+        return
+    session = str(event.get("session_id") or "")
+    if not session:
+        return
+    name = event.get("hook_event_name", "")
+    with State() as st:
+        st.sweep()
+        if name == "SessionEnd":
+            key = st.slot_of(session)
+            if key and event.get("reason") != "clear":
+                del st.slots[key]
+            return
+        status = status_for(event)
+        if not status:
+            return
+        key = st.claim(session, str(event.get("cwd") or "")) if status == "working" else st.slot_of(session)
+        if not key:
+            return
+        entry = st.slots[key]
+        if entry.get("status") != status or "since" not in entry:
+            entry["since"] = int(time.time())
+        entry["status"] = status
+        entry["detail"] = detail_for(event, status)
+        if not entry.get("address"):
+            place(entry)
+
+
+def cursor_pos():
+    try:
+        out = subprocess.run(["hyprctl", "cursorpos"], capture_output=True,
+                             text=True, timeout=3).stdout
+        x, y = out.strip().split(",")
+        return int(float(x)), int(float(y))
+    except Exception:
+        return None
+
+
+def cmd_focus(n, pointer=None):
+    """Jump to slot n's window, on any workspace, and leave the pointer where
+    it was (Hyprland would otherwise warp it into the window)."""
+    pointer = pointer or cursor_pos()
+    with State() as st:
+        st.sweep()
+        entry = st.slots.get(str(n))
+        if not entry:
+            return
+        # Always re-check: the window may have closed or been replaced.
+        place(entry)
+        address = entry.get("address") or ""
+        where = entry.get("tmux")
+        bg = entry.get("background")
+        cwd = entry.get("cwd")
+    if where:
+        tmux(where["socket"], "select-window", "-t", where["target"].rsplit(".", 1)[0])
+        tmux(where["socket"], "select-pane", "-t", where["target"])
+    if address:
+        if not focus_address(address, pointer):
+            print(f"billboard: could not focus {address}", file=sys.stderr)
+        return
+    # Still running but in no window: bring it back in a new terminal here.
+    if where:
+        session = where["target"].split(":", 1)[0]
+        open_terminal(["tmux", "-S", where["socket"], "attach-session", "-t", session], cwd)
+    elif bg:
+        open_terminal(["claude", "attach", bg], cwd)
+
+
+def focus_address(address, pointer=None):
+    """Focus a window by address, then put the pointer back. One round trip.
+    Hyprland's Lua config takes hl.dsp calls; older Hyprland the plain ones."""
+    if not address.startswith("0x") or not all(c in "0123456789abcdefx" for c in address.lower()):
+        return False
+    lua = [f'dispatch hl.dsp.focus({{ window = "address:{address}" }})']
+    legacy = [f"dispatch focuswindow address:{address}"]
+    if pointer:
+        x, y = pointer
+        lua.append(f"dispatch hl.dsp.cursor.move({{ x = {x}, y = {y} }})")
+        legacy.append(f"dispatch movecursor {x} {y}")
+    for batch in (lua, legacy):
+        try:
+            out = subprocess.run(["hyprctl", "--batch", " ; ".join(batch)],
+                                 capture_output=True, text=True, timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if out.returncode == 0 and out.stdout.strip().startswith("ok"):
+            return True
+    return False
+
+
+def cmd_arrange():
+    """Move each agent's window to the workspace with its number: the agent
+    in 一 to workspace 1, 二 to 2, and so on. Windows move without taking
+    focus along. A window holding more than one agent goes with the lowest."""
+    with State() as st:
+        st.sweep()
+        live = {c.get("address") for c in hypr_clients()}
+        moves, taken = [], set()
+        for n in sorted(st.slots, key=int):
+            entry = st.slots[n]
+            if not entry.get("address") or entry["address"] not in live:
+                place(entry)
+            address = entry.get("address") or ""
+            if address in taken or not address.startswith("0x"):
+                continue
+            taken.add(address)
+            moves.append((int(n), address))
+    if not moves:
+        return
+    lua = [f'dispatch hl.dsp.window.move({{ workspace = "{n}", follow = false, window = "address:{a}" }})'
+           for n, a in moves]
+    legacy = [f"dispatch movetoworkspacesilent {n},address:{a}" for n, a in moves]
+    for batch in (lua, legacy):
+        try:
+            out = subprocess.run(["hyprctl", "--batch", " ; ".join(batch)],
+                                 capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if out.returncode == 0 and out.stdout.strip().startswith("ok"):
+            return
+
+
+def main():
+    args = sys.argv[1:]
+    try:
+        if args[:1] == ["hook"]:
+            cmd_hook()
+        elif args[:1] == ["focus"] and len(args) in (2, 4) and all(a.lstrip("-").isdigit() for a in args[1:]):
+            cmd_focus(int(args[1]), (int(args[2]), int(args[3])) if len(args) == 4 else None)
+        elif args[:1] == ["arrange"]:
+            cmd_arrange()
+        elif args[:1] == ["sweep"]:
+            with State() as st:
+                st.sweep()
+        else:
+            print(__doc__.strip())
+            return 2
+    except Exception:
+        # A hook must never get in Claude's way.
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
